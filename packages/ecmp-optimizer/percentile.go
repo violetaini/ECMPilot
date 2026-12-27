@@ -161,7 +161,12 @@ func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 	if free >= goal {
 		d.cold = false
 	}
-	early := !d.cold && now < d.next && free >= max(1, goal/2)
+	// At the upper tier start a regular refill before the projected
+	// ready queue drops below half within one cooldown. Keep the shared
+	// scheduler, independent retest, and earliest-round barriers intact.
+	refill := d.stock.burst && goal == 256 && free < goal &&
+		(free < goal*3/4 || (free-goal/2)*60 <= d.lastMinute(now)*cooldown)
+	early := !refill && !d.cold && now < d.next && free >= max(1, goal/2)
 	missing, expiring := d.front(now, lookahead)
 	deficit := missing + expiring - len(spare)
 	confirm := early && d.rank.confirm
@@ -169,7 +174,13 @@ func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 		return
 	}
 	b := allowance(free, goal)
-	if d.cold {
+	if refill {
+		// Use the existing shortage wave budget to confirm candidates.
+		b = allowance(0, goal)
+		if d.cold {
+			b.fresh = min(b.fresh, 512-d.initial)
+		}
+	} else if d.cold {
 		b.fresh = min(32, 512-d.initial)
 	}
 	// Retest pending discoveries, then the oldest unissued reserves.

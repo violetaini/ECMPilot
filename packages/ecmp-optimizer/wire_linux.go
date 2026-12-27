@@ -3,9 +3,14 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -254,8 +259,8 @@ func (d *daemon) accountProbe(p int, b transferred) {
 	d.metered[p] = b
 }
 
-// Read one filtered Netlink dump per destination port, including every
-// ingress zone. The reply tuple identifies the public NAT address and port.
+// Local adaptation: read one conntrack snapshot for all destination ports.
+// Keep the original destination port separate from the translated reply port.
 func occupied(ds []*daemon, now int64) (map[*daemon]mapping, error) {
 	state := map[*daemon]mapping{}
 	groups := map[int]map[reply]*daemon{}
@@ -271,82 +276,129 @@ func occupied(ds []*daemon, now int64) (map[*daemon]mapping, error) {
 		groups[port][key] = d
 		state[d] = mapping{busy: map[int]bool{}, closing: map[int]bool{}}
 	}
-	for port, byReply := range groups {
-		data, err := command("", "conntrack", "-L", "-f", "ipv4", "-p", "tcp", "--dport", strconv.Itoa(port), "-o", "id")
+	if len(groups) == 0 {
+		return state, nil
+	}
+	// Read one IPv4 TCP snapshot for all targets. procfs lacks the stable
+	// connection IDs needed by syncConnections to associate handshake samples.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "conntrack", "-L", "-f", "ipv4", "-p", "tcp", "-o", "id")
+	var errout bytes.Buffer
+	cmd.Stderr = &errout
+	r, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	result, scanErr := scanMappings(r, false, groups, state, now)
+	if scanErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("conntrack: %w %s", waitErr, strings.TrimSpace(errout.String()))
+	}
+	return result, nil
+}
+func scanMappings(r io.Reader, proc bool, groups map[int]map[reply]*daemon, state map[*daemon]mapping, now int64) (map[*daemon]mapping, error) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		raw := sc.Bytes()
+		if len(raw) == 0 {
+			continue
+		}
+		if proc && (!bytes.HasPrefix(raw, []byte("ipv4 ")) || !bytes.Contains(raw, []byte(" tcp "))) {
+			continue
+		}
+		_, tail, ok := bytes.Cut(raw, []byte(" dport="))
+		if !ok {
+			return nil, fmt.Errorf("missing TCP destination port")
+		}
+		ptxt, _, _ := bytes.Cut(tail, []byte(" "))
+		port, err := strconv.Atoi(string(ptxt))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid original port")
 		}
-		for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
-			if line == "" {
-				continue
-			}
-			var server, local, external, origin, sport string
-			var id uint64
-			var traffic transferred
-			directions := 0
-			for _, field := range strings.Fields(line) {
-				if v, ok := strings.CutPrefix(field, "id="); ok {
-					id, _ = strconv.ParseUint(v, 10, 32)
-				}
-				if v, ok := strings.CutPrefix(field, "src="); ok && origin == "" {
-					origin = v
-				}
-				if v, ok := strings.CutPrefix(field, "sport="); ok && sport == "" {
-					sport = v
-				}
-				if v, ok := strings.CutPrefix(field, "bytes="); ok {
-					if directions == 0 {
-						traffic.tx = number(v)
-					} else {
-						traffic.rx = number(v)
-					}
-					directions++
-				}
-				if v, ok := strings.CutPrefix(field, "dst="); ok {
-					if server == "" {
-						server = v
-					} else {
-						local = v
-					}
-				}
-				if v, ok := strings.CutPrefix(field, "dport="); ok {
-					external = v
-				}
-			}
-			if local == "" || server == "" {
-				return nil, fmt.Errorf("invalid reply tuple")
-			}
-			d := byReply[reply{server, local}]
-			if d == nil {
-				continue
-			}
-			p, err := strconv.Atoi(external)
-			if err != nil || p < 1 || p > 65535 {
-				return nil, fmt.Errorf("invalid conntrack port")
-			}
-			m := state[d]
-			if d.probes[p] != 0 && directions == 2 && origin == local && sport == external {
-				d.accountProbe(p, traffic)
-				if !strings.Contains(line, " TIME_WAIT ") && !strings.Contains(line, " CLOSE ") {
-					m.probeOpen = true
-				}
-			}
-			m.busy[p] = true
-			if strings.Contains(line, " ESTABLISHED ") {
-				if d.probes[p] == 0 {
-					m.active++
-					if len(m.connections) < 512 {
-						m.connections = append(m.connections, liveConnection{Source: origin + ":" + sport, Port: p, id: uint32(id)})
-					}
-				}
-			} else if !strings.Contains(line, " SYN_SENT ") && !strings.Contains(line, " SYN_RECV ") {
-				m.closing[p] = true
-				if !d.closing[p] {
-					d.mark(p, now+cooldown)
-				}
-			}
-			state[d] = m
+		byReply := groups[port]
+		if byReply == nil {
+			continue
 		}
+		line := string(raw)
+		var server, local, external, origin, sport string
+		var id uint64
+		var traffic transferred
+		directions := 0
+		for _, field := range strings.Fields(line) {
+			if v, ok := strings.CutPrefix(field, "id="); ok {
+				id, _ = strconv.ParseUint(v, 10, 32)
+			}
+			if v, ok := strings.CutPrefix(field, "src="); ok && origin == "" {
+				origin = v
+			}
+			if v, ok := strings.CutPrefix(field, "sport="); ok && sport == "" {
+				sport = v
+			}
+			if v, ok := strings.CutPrefix(field, "bytes="); ok {
+				if directions == 0 {
+					traffic.tx = number(v)
+				} else {
+					traffic.rx = number(v)
+				}
+				directions++
+			}
+			if v, ok := strings.CutPrefix(field, "dst="); ok {
+				if server == "" {
+					server = v
+				} else {
+					local = v
+				}
+			}
+			if v, ok := strings.CutPrefix(field, "dport="); ok && local != "" {
+				external = v
+			}
+		}
+		if local == "" || server == "" {
+			return nil, fmt.Errorf("invalid reply tuple")
+		}
+		d := byReply[reply{server, local}]
+		if d == nil {
+			continue
+		}
+		p, err := strconv.Atoi(external)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid conntrack port")
+		}
+		m := state[d]
+		if d.probes[p] != 0 && directions == 2 && origin == local && sport == external {
+			d.accountProbe(p, traffic)
+			if !strings.Contains(line, " TIME_WAIT ") && !strings.Contains(line, " CLOSE ") {
+				m.probeOpen = true
+			}
+		}
+		m.busy[p] = true
+		if strings.Contains(line, " ESTABLISHED ") {
+			if d.probes[p] == 0 {
+				m.active++
+				if len(m.connections) < 512 {
+					m.connections = append(m.connections, liveConnection{Source: origin + ":" + sport, Port: p, id: uint32(id)})
+				}
+			}
+		} else if !strings.Contains(line, " SYN_SENT ") && !strings.Contains(line, " SYN_RECV ") {
+			m.closing[p] = true
+			if !d.closing[p] {
+				d.mark(p, now+cooldown)
+			}
+		}
+		state[d] = m
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
 	}
 	return state, nil
 }

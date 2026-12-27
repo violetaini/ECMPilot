@@ -110,6 +110,53 @@ type stock struct {
 	Pressure            int
 	LastChange, Surplus int64
 	lastDemand          int64
+	burst               bool
+	quietSince          int64
+}
+
+// Burst mode belongs to the current target configuration, never the snapshot.
+func (s *stock) ceiling() int {
+	if s.burst {
+		return 256
+	}
+	return 128
+}
+
+func (s *stock) configure(c config) {
+	if c.burst != s.burst {
+		s.burst = c.burst
+		s.Pressure, s.Surplus, s.quietSince = 0, 0, 0
+	}
+	s.Floor = c.floor
+	s.Target = min(s.ceiling(), max(s.Target, c.floor))
+}
+
+// The ceiling does not allocate ports. Pre-warm large queues only
+// with evidence of material shortages on this exact path today.
+func (s *stock) warm(c counts) {
+	if s.burst && c["empty"] >= 128 && c["empty"]*9 >= c["issued"] {
+		s.Target = s.ceiling()
+	}
+}
+
+// Estimate new flows over one cooldown. A real miss also warrants the
+// larger queue. Retire excess reservations by consumption, never by
+// deleting live keys underneath the kernel cursor.
+func (s *stock) forecast(now int64, minute int, miss bool) {
+	if miss || minute*cooldown >= 128*60 {
+		s.Target = s.ceiling()
+		s.Pressure, s.Surplus, s.quietSince = 0, 0, 0
+	} else if minute > 12 || s.Target <= max(s.Floor, 64) {
+		s.quietSince = 0
+	} else if s.quietSince == 0 {
+		s.quietSince = now
+	} else if now-s.quietSince >= 2*interval {
+		// Drain one tier per quiet half hour. Keep a configured floor,
+		// and leave the optional 64 -> 32 step to the daily policy.
+		s.Target = max(s.Floor, s.Target/2)
+		s.Pressure, s.Surplus, s.quietSince = 0, now, now
+		s.LastChange = now
+	}
 }
 
 // A maintenance round can put much of the inventory in cooldown. Only
@@ -142,7 +189,7 @@ func (s *stock) adjust(now int64, free int, miss bool) {
 		return
 	}
 	if miss && (now-s.LastChange >= cooldown || s.Pressure > 0) {
-		s.Target = min(128, s.Target*2)
+		s.Target = min(s.ceiling(), s.Target*2)
 		s.LastChange = now
 		s.Pressure = 0
 		return
@@ -156,7 +203,11 @@ func (s *stock) adjust(now int64, free int, miss bool) {
 	s.LastChange = now
 	s.Pressure++
 	if s.Pressure >= 2 {
-		s.Target = min(s.Target*2, 128)
+		// Background maintenance can also drain the queue. Reserve the
+		// extra tier for misses or the measured flow forecast.
+		if s.Target < 128 {
+			s.Target = min(s.Target*2, 128)
+		}
 		s.Pressure = 0
 	}
 }
