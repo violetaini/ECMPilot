@@ -13,7 +13,7 @@ start_service() {
 	rm -f "$retry"
 	procd_open_instance optimizer
 	procd_set_param command /usr/libexec/ecmp-optimizer-start "$retry" "$threshold" "$interval"
-	procd_set_param env GOMAXPROCS=1 GOMEMLIMIT=12MiB
+	procd_set_param env GOMAXPROCS=1 GOMEMLIMIT=18MiB
 	procd_set_param respawn "$threshold" "$interval" 0
 	procd_set_param term_timeout 12
 	procd_set_param stderr 1

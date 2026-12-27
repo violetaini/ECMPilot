@@ -78,7 +78,7 @@ func (d *daemon) restoreInventory(now int64, saved savedTarget, m mapping, count
 		len(d.slots) != 0 || saved.Scope != d.upgradeScope() || saved.Wire.Index != d.link.index ||
 		saved.Wire.Carrier != d.carrier || saved.Cut <= 0 || len(saved.Seen) < 16 || len(saved.Seen) > 96 ||
 		saved.Stock.Floor != d.cfg.floor || saved.Stock.Target < d.cfg.floor ||
-		!slices.Contains([]int{32, 64, 128}, saved.Stock.Target) ||
+		(!slices.Contains([]int{32, 64, 128}, saved.Stock.Target) && !(d.cfg.burst && saved.Stock.Target == 256)) ||
 		saved.Published > now || saved.Evidence > now || saved.Evidence <= now-ttl ||
 		saved.Next > now+2*interval {
 		return "", nil
@@ -109,6 +109,7 @@ func (d *daemon) restoreInventory(now int64, saved savedTarget, m mapping, count
 		return "", nil
 	}
 	d.stock = saved.Stock
+	d.stock.configure(d.cfg)
 	d.stock.Surplus = 0
 	d.split, d.cut, d.seen = saved.Split, saved.Cut, saved.Seen
 	d.publishedAt, d.evidenceAt, d.next = saved.Published, saved.Evidence, saved.Next

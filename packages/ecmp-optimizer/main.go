@@ -54,7 +54,8 @@ type daemon struct {
 }
 
 func newDaemon(c config, w link, start int64) *daemon {
-	d := &daemon{cfg: c, link: w, cold: true, startup: start, stock: stock{Target: c.floor, Floor: c.floor}}
+	d := &daemon{cfg: c, link: w, cold: true, startup: start}
+	d.stock.configure(c)
 	d.ordinary, _ = ordinaryRanges(c.exclude) // validated by loadConfig
 	for _, span := range d.ordinary {
 		d.ordinaryCount += span.last - span.first + 1
@@ -72,7 +73,7 @@ func newDaemon(c config, w link, start int64) *daemon {
 	d.probes = map[int]int64{}
 	d.metered = map[int]transferred{}
 	d.recent = map[int]segment{}
-	d.freshBuffer = make([]int, 0, len(d.ports))
+
 	return d
 }
 
@@ -103,7 +104,7 @@ func (d *daemon) restrict(x *excludedPorts) {
 
 func (d *daemon) inventory(now int64) (int, int) {
 	spare, cooling := 0, 0
-	for i, q := range d.ports {
+	for i, q := range d.ports[:] {
 		if !q.good(now) {
 			continue
 		}
@@ -114,6 +115,33 @@ func (d *daemon) inventory(now int64) (int, int) {
 		}
 	}
 	return spare, cooling
+}
+
+func (d *daemon) lastMinute(now int64) int {
+	minute := 0
+	for _, m := range d.minute {
+		if m.At > now-60 {
+			minute += m.Count
+		}
+	}
+	return minute
+}
+
+// Local policy affects cold admission only. The probe budget and round-robin
+// replenishment of admitted targets remain shared.
+func (d *daemon) before(other *daemon, now int64) bool {
+	if d.cfg.openClash != other.cfg.openClash {
+		return d.cfg.openClash
+	}
+	if d.cfg.openClash {
+		if a, b := d.lastMinute(now), other.lastMinute(now); a != b {
+			return a > b
+		}
+		if d.established != other.established {
+			return d.established > other.established
+		}
+	}
+	return d.priorDemand > other.priorDemand
 }
 
 func (d *daemon) status(now int64) map[string]any {
@@ -131,12 +159,7 @@ func (d *daemon) status(now int64) map[string]any {
 	case d.active:
 		state = d.cfg.mode
 	}
-	minute := 0
-	for _, m := range d.minute {
-		if m.At > now-60 {
-			minute += m.Count
-		}
-	}
+	minute := d.lastMinute(now)
 	reason := ""
 	available := d.available()
 	if d.active && available == 0 {
@@ -149,7 +172,7 @@ func (d *daemon) status(now int64) map[string]any {
 	data := map[string]any{
 		"state": state, "mode": d.cfg.mode, "strategy": d.cfg.strategy, "method": method, "candidates": len(d.rank.waiting), "reason": reason, "pause": d.pause,
 		"wan": d.cfg.wan, "device": d.cfg.device, "address": d.link.ip, "target": d.cfg.address, "port": d.cfg.port,
-		"stock": d.stock.Target, "restored": d.restored, "available": available, "spare": spare, "cooling": cooling,
+		"stock": d.stock.Target, "stock_ceiling": d.stock.ceiling(), "restored": d.restored, "available": available, "spare": spare, "cooling": cooling,
 		"contiguous": d.contiguous(), "recovered": d.last.recovered(),
 		"busy": len(d.busy), "established": d.established, "new_60s": minute, "conflicts": d.conflicts,
 		"fallback_empty": d.last.Empty, "fallback_inactive": d.last.Inactive, "non_initial": d.last.NonInitial,
@@ -214,7 +237,7 @@ func (d *daemon) update(now int64, m mapping, count counters, guard string) (str
 		d.cut, d.seen = 0, nil
 		d.rank = ranking{}
 		// A resource pause freezes the queue; a failed target must relearn.
-		for i := range d.ports {
+		for i := range d.ports[:] {
 			d.ports[i].ms = 0
 		}
 		for _, j := range d.queue {
@@ -245,6 +268,11 @@ func (d *daemon) update(now int64, m mapping, count counters, guard string) (str
 	} else {
 		d.stock.Surplus = 0
 	}
+	if d.stock.burst && healthy && d.active {
+		d.stock.forecast(now, d.lastMinute(now), missed)
+	} else {
+		d.stock.quietSince = 0
+	}
 	if healthy {
 		d.schedule(now, spare, fresh, free)
 	}
@@ -260,6 +288,9 @@ func (d *daemon) update(now int64, m mapping, count counters, guard string) (str
 }
 
 type engine struct {
+	// Admission, update and panel commands run serially on the event loop.
+	// Schedulers copy selected ports into jobs before this scratch is reused.
+	freshScratch [lastPort - lowPort + 1]int
 	scheduler
 	history              journal
 	panel                chan panelCallIn
@@ -423,6 +454,7 @@ func (e *engine) sync(now int64) error {
 			}
 			previous := d
 			d = newDaemon(c, w, start)
+			d.freshBuffer = e.freshScratch[:0]
 			if c.anchor.IsValid() {
 				if e.held == nil {
 					e.held = anchorSet{}
@@ -438,6 +470,7 @@ func (e *engine) sync(now int64) error {
 			for _, v := range e.history.daily {
 				if v.Target == scope.Target && v.WAN == scope.WAN && v.Address == scope.Address && v.Remote == scope.Remote {
 					d.priorDemand = v.Counts["business_attempts"]
+					d.stock.warm(v.Counts)
 					break
 				}
 			}
@@ -456,8 +489,7 @@ func (e *engine) sync(now int64) error {
 					}
 				}
 				d.cfg = c
-				d.stock.Floor = c.floor
-				d.stock.Target = max(d.stock.Target, c.floor)
+				d.stock.configure(c)
 				modify += d.dispatch()
 			}
 		}
@@ -566,7 +598,7 @@ func (e *engine) startNext(clock time.Time) *daemon {
 		if !d.waitingStart || now < d.startup || now < d.retryAfter || d.pause != "" || d.cfg.anchor.IsValid() && d.anchorQuota() == 0 {
 			continue
 		}
-		if next == nil || d.priorDemand > next.priorDemand {
+		if next == nil || d.before(next, now) {
 			next = d
 		}
 	}

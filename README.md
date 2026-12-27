@@ -10,6 +10,8 @@
 
 [简体中文](README.zh-CN.md) · [Handbook](https://ecmpilot.nxtrace.org/en/) · [Configuration](docs/configuration.md) · [Field results](docs/results.md)
 
+> **Fork changes** · This branch prioritizes OpenClash targets during warmup and uses a single conntrack scan per tick. Unanchored live targets can grow to 256 ports on demand. Set `stock_ceiling=128` on a target to keep the previous limit. The installer links below download upstream builds. Build from this branch for these changes.
+
 A TCP tunnel can spend hours on a slow path. Where equal-cost multipath routing (ECMP) uses the source port to choose a path, a different port may lower handshake latency. ECMPilot tests ports on your current WAN and reserves faster ones for new proxy, tunnel and cross-region connections. Existing connections keep their NAT bindings.
 
 ## Check your setup
