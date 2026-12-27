@@ -185,6 +185,17 @@ func TestHandoffInventory(t *testing.T) {
 			t.Fatal("incompatible target restored")
 		}
 	}
+	large := s
+	large.Stock.Target = 256
+	normal := makeTarget()
+	if b, err := normal.restoreInventory(now+5, large, ct, counters{}); err != nil || b != "" {
+		t.Fatal("restored large stock above explicit ceiling")
+	}
+	burst := makeTarget()
+	burst.cfg.burst = true
+	if b, err := burst.restoreInventory(now+5, large, ct, counters{}); err != nil || b == "" || burst.stock.Target != 256 || !burst.stock.burst {
+		t.Fatal("failed to restore expanded stock")
+	}
 	c := makeTarget()
 	batch, err := c.restoreInventory(now+5, s, ct, counters{})
 	if err != nil || batch == "" || !slices.Equal(c.slots, []int{61005, 61011}) ||

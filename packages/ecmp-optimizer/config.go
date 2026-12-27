@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -26,7 +27,7 @@ type config struct {
 	strategy                     string
 	exclude                      string
 	preferred                    *excludedPorts
-	validate                     bool
+	validate, openClash, burst   bool
 	floor                        int
 	// Optional idle TCP endpoint that keeps upstream NAT mappings alive.
 	anchor, anchorCheck   netip.AddrPort
@@ -86,6 +87,10 @@ func parseConfig(text string) (*serviceConfig, error) {
 			continue
 		}
 		c := config{name: name, wan: v["wan"], mode: v["mode"], pilotSource: v["pilot_source"]}
+		var tags []string
+		if json.Unmarshal([]byte(v["tags"]), &tags) == nil {
+			c.openClash = slices.Contains(tags, "OpenClash")
+		}
 		c.exclude = v["exclude_ports"]
 		if n := v["validation_batches"]; n != "" && n != strconv.Itoa(studyCycles) {
 			return nil, fmt.Errorf("%s: invalid validation_batches", name)
@@ -146,6 +151,13 @@ func parseConfig(text string) (*serviceConfig, error) {
 			if bad := c.anchorLimits.InvalidField(); bad != "" {
 				return nil, fmt.Errorf("invalid %s", bad)
 			}
+		}
+		switch v["stock_ceiling"] {
+		case "128": // Explicit per-target opt-out.
+		case "", "256":
+			c.burst = c.mode == "live" && !c.anchor.IsValid()
+		default:
+			return nil, fmt.Errorf("%s: invalid stock_ceiling", name)
 		}
 		bindings = append(bindings, anchorcfg.Binding{Device: c.device, Target: netip.AddrPortFrom(a, uint16(c.port)), Route: route})
 		seen[c.endpoint] = true

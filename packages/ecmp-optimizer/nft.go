@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"regexp"
+
 	"strconv"
 	"strings"
 	"time"
@@ -110,26 +110,82 @@ type counters struct {
 
 func (c counters) recovered() int { return max(0, c.Retry-c.Empty) }
 
-var counterPattern = regexp.MustCompile(`counter packets ([0-9]+) bytes [0-9]+ [^\n]*comment "([a-zA-Z0-9_]+):(cursor|attempt|retry|empty|inactive|probe|non_initial)"`)
-
 func readCounters() (map[string]counters, error) {
 	text, err := command("", "nft", "-nt", "list", "table", "ip", "ecmp_optimizer")
 	if err != nil {
 		return nil, err
 	}
-	vals := map[string]map[string]int{}
-	for _, m := range counterPattern.FindAllStringSubmatch(text, -1) {
-		if vals[m[2]] == nil {
-			vals[m[2]] = map[string]int{}
-		}
-		vals[m[2]][m[3]], _ = strconv.Atoi(m[1])
-	}
+	return parseCounters(text)
+}
+
+// Parse only named counters from this table. Reject incomplete sets.
+func parseCounters(text string) (map[string]counters, error) {
 	out := map[string]counters{}
-	for name, v := range vals {
-		if len(v) != 7 {
+	seen := map[string]uint8{}
+	for len(text) > 0 {
+		var line string
+		line, text, _ = strings.Cut(text, "\n")
+		_, rest, ok := strings.Cut(line, "counter packets ")
+		if !ok {
+			continue
+		}
+		packets, rest, ok := strings.Cut(rest, " bytes ")
+		if !ok {
+			continue
+		}
+		_, rest, ok = strings.Cut(rest, "comment \"")
+		if !ok {
+			continue
+		}
+		pair, _, ok := strings.Cut(rest, "\"")
+		if !ok {
+			continue
+		}
+		name, key, ok := strings.Cut(pair, ":")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(packets)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid packet count for %s", name)
+		}
+		v := out[name]
+		var field uint8
+		switch key {
+		case "cursor":
+			field = 1
+			v.Cursor = n
+		case "attempt":
+			field = 2
+			v.Attempt = n
+		case "retry":
+			field = 64
+			v.Retry = n
+		case "empty":
+			field = 4
+			v.Empty = n
+		case "inactive":
+			field = 8
+			v.Inactive = n
+		case "probe":
+			field = 16
+			v.Probe = n
+		case "non_initial":
+			field = 32
+			v.NonInitial = n
+		default:
+			continue
+		}
+		if seen[name]&field != 0 {
+			return nil, fmt.Errorf("duplicate nft counter for %s", name)
+		}
+		seen[name] |= field
+		out[name] = v
+	}
+	for name, mask := range seen {
+		if mask != 127 {
 			return nil, fmt.Errorf("incomplete nft counters for %s", name)
 		}
-		out[name] = counters{v["cursor"], v["attempt"], v["retry"], v["empty"], v["inactive"], v["probe"], v["non_initial"]}
 	}
 	return out, nil
 }

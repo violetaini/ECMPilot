@@ -97,7 +97,7 @@ func (p *pool) reconcile(now int64, busy map[int]bool, cursor int) error {
 
 func (p *pool) candidates(now int64) (spare, fresh []int) {
 	fresh = p.freshBuffer[:0]
-	for i, q := range p.ports {
+	for i, q := range p.ports[:] {
 		port := lowPort + i
 		if !p.ready(now, port) {
 			continue
