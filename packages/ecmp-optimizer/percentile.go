@@ -129,6 +129,15 @@ func (d *daemon) complete(now int64) {
 	}
 }
 
+// Prioritize live queues with current demand and little usable stock.
+func (d *daemon) underPressure(now int64, free int) bool {
+	if !d.active || !d.stock.burst || d.cfg.mode != "live" || d.cfg.anchor.IsValid() || d.studying || free >= d.stock.Target {
+		return false
+	}
+	minute := d.lastMinute(now)
+	return minute > 12 && (free < d.stock.Target/2 || free*60 <= minute*cooldown)
+}
+
 func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 	if d.batchOpen || d.inflight > 0 {
 		return
@@ -177,6 +186,9 @@ func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 	if refill {
 		// Use the existing shortage wave budget to confirm candidates.
 		b = allowance(0, goal)
+		if d.underPressure(now, free) {
+			b.recheck = 32
+		}
 		if d.cold {
 			b.fresh = min(b.fresh, 512-d.initial)
 		}
@@ -247,6 +259,14 @@ func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 			perPort = 2
 		}
 		need := max(goal-future, b.recheck-len(waiting)-len(spare))
+		// On quiet paths keep a half-queue through the next two intervals.
+		// Protect the front, independent confirmation and scheduled controls.
+		if d.active && d.stock.burst && !d.cfg.anchor.IsValid() && d.cfg.mode == "live" &&
+			now-max(d.startup, d.stock.lastDemand) >= 300 && d.lastMinute(now) == 0 && d.established == 0 &&
+			free >= goal/2 && missing+expiring == 0 && d.due(now) == 0 {
+			need = max(16, goal/2) - future
+			b.fresh = 0
+		}
 		if need > 0 {
 			b.fresh = max(b.fresh, min(96, max(16, need*perPort)))
 		}
@@ -254,5 +274,7 @@ func (d *daemon) schedule(now int64, spare, fresh []int, free int) {
 			b.fresh = 0
 		}
 	}
+	// Extra confirmations displace discovery one for one, never controls.
+	b.fresh = min(b.fresh, 128-b.control-len(retests))
 	d.enqueue(b, retests, fresh)
 }

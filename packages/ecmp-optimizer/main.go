@@ -127,8 +127,8 @@ func (d *daemon) lastMinute(now int64) int {
 	return minute
 }
 
-// Local policy affects cold admission only. The probe budget and round-robin
-// replenishment of admitted targets remain shared.
+// OpenClash preference affects cold admission only. Running queues
+// share a single budget and receive priority based on observed demand.
 func (d *daemon) before(other *daemon, now int64) bool {
 	if d.cfg.openClash != other.cfg.openClash {
 		return d.cfg.openClash

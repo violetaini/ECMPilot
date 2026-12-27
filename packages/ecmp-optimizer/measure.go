@@ -263,9 +263,10 @@ func (d *daemon) finish(now time.Time) error {
 
 func (d *daemon) enqueue(b budget, spare, fresh []int) {
 	add := func(kind string, p int) { d.queue = append(d.queue, job{p, kind}); d.reserved[p] = true }
-	for i := 0; i < b.control; i++ {
+	pairs := max(b.control, min(b.recheck, len(spare)))
+	for i := 0; i < pairs; i++ {
 		first := len(d.queue)
-		for try := 0; try < 32; try++ {
+		for try := 0; i < b.control && try < 32; try++ {
 			p := d.controlPort()
 			if !d.reserved[p] && !d.busy[p] && d.pending[p] == nil && d.probes[p] == 0 {
 				add(control, p)
@@ -340,19 +341,19 @@ func (s *scheduler) nextWait(ds []*daemon, now time.Time) time.Duration {
 }
 
 type scheduler struct {
-	awaiting       *attempt
-	parallel       int
-	last           time.Time
-	inFlight, next int
-	peak           int
-	starts         uint64
-	launches       [60]minuteCount
-	results        chan result
-	held           anchorSet
+	awaiting                     *attempt
+	parallel                     int
+	last                         time.Time
+	inFlight, next, priorityNext int
+	peak                         int
+	starts                       uint64
+	launches                     [60]minuteCount
+	results                      chan result
+	held                         anchorSet
 }
 
-// Round robin over the ready queues with a single global rate/concurrency
-// budget. No accumulated credit after a pause.
+// Alternate an optional pressure slot with ordinary round robin. Both
+// use the same rate/concurrency limits. No accumulated credit after a pause.
 func (s *scheduler) launch(ds []*daemon, now time.Time) {
 	// The first dial can wait for neighbour resolution. Do not let its
 	// initial SYN bunch up with the next probe on the wire.
@@ -362,15 +363,25 @@ func (s *scheduler) launch(ds []*daemon, now time.Time) {
 	if s.inFlight >= s.parallel || now.Sub(s.last) < s.spacing() {
 		return
 	}
+	if s.starts%2 == 0 && s.launchFrom(ds, now, &s.priorityNext, true) {
+		return
+	}
+	s.launchFrom(ds, now, &s.next, false)
+}
+
+func (s *scheduler) launchFrom(ds []*daemon, now time.Time, cursor *int, pressureOnly bool) bool {
 	for i := 0; i < len(ds); i++ {
-		d := ds[s.next%len(ds)]
-		s.next = (s.next + 1) % len(ds)
+		d := ds[*cursor%len(ds)]
+		*cursor = (*cursor + 1) % len(ds)
+		if pressureOnly && !d.underPressure(now.Unix(), d.available()) {
+			continue
+		}
 		if !d.canLaunch(now) || now.Sub(d.lastLaunch) < probeSpacing {
 			continue
 		}
 		if d.checkDue(now.Unix()) {
 			if s.launchCheck(d, now) {
-				return
+				return true
 			}
 			if len(d.queue) == 0 {
 				continue
@@ -422,7 +433,7 @@ func (s *scheduler) launch(ds []*daemon, now time.Time) {
 				c, public, err := connectAnchor(w, cfg, cfg.anchor, j.Port)
 				s.results <- result{owner: d, port: j.Port, err: err, opened: true, anchor: c, public: public, expected: held}
 			}(d.link, d.cfg)
-			return
+			return true
 		}
 		if j.Kind == explore && d.cold && !d.studying {
 			d.initial++
@@ -434,8 +445,9 @@ func (s *scheduler) launch(ds []*daemon, now time.Time) {
 		d.pending[j.Port] = &attempt{job: j, start: now, anchor: held}
 		s.awaiting = d.pending[j.Port]
 		go func(w link, c endpoint) { s.results <- result{owner: d, port: j.Port, err: dial(w, c, j.Port)} }(d.link, d.cfg.endpoint)
-		return
+		return true
 	}
+	return false
 }
 
 func (s *scheduler) start(d *daemon, now time.Time) {
