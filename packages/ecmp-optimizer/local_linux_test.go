@@ -88,7 +88,7 @@ func TestLocalCounters(t *testing.T) {
 		text += fmt.Sprintf("counter packets %d bytes 200 jump something comment \"target:%s\"\n", i+1, k)
 	}
 	c, err := parseCounters(text)
-	if err != nil || c["target"] != (counters{1, 2, 3, 4, 5, 6, 7}) {
+	if err != nil || c["target"] != (counters{1, 2, 3, 4, 5, 6, 7, 0}) {
 		t.Fatal(c, err)
 	}
 	for _, bad := range []string{text + text, strings.Replace(text, "target:probe", "wrong:probe", 1)} {

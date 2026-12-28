@@ -20,6 +20,9 @@ import (
 
 const probeMark = 0x45434d50
 
+// Mihomo's locally scheduled TCP checks. Distinct from our own probe sockets.
+const healthMark = 0x45434843
+
 type link struct {
 	index int
 	ip    string
@@ -113,6 +116,12 @@ func headerFilter(local uint32, peers map[peer]*daemon) []syscall.SockFilter {
 	}
 	match(12, 0)
 	f[outJump].K = uint32(len(f) - outJump - 1)
+	// SKF_AD_OFF + SKF_AD_MARK. Ignore marked egress before recording
+	// ordinary RTT samples, demand or pressure. Replies without a SYN
+	// observation cannot create a business attempt.
+	add(0x20, 0xfffff014, 0, 0)
+	add(0x15, healthMark, 0, 1)
+	add(6, 0, 0, 0)
 	match(16, 2)
 	return f
 }
@@ -307,6 +316,7 @@ func occupied(ds []*daemon, now int64) (map[*daemon]mapping, error) {
 	return result, nil
 }
 func scanMappings(r io.Reader, proc bool, groups map[int]map[reply]*daemon, state map[*daemon]mapping, now int64) (map[*daemon]mapping, error) {
+	healthField := "mark=" + strconv.Itoa(healthMark)
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		raw := sc.Bytes()
@@ -332,9 +342,13 @@ func scanMappings(r io.Reader, proc bool, groups map[int]map[reply]*daemon, stat
 		line := string(raw)
 		var server, local, external, origin, sport string
 		var id uint64
+		health := false
 		var traffic transferred
 		directions := 0
 		for _, field := range strings.Fields(line) {
+			if field == healthField {
+				health = true
+			}
 			if v, ok := strings.CutPrefix(field, "id="); ok {
 				id, _ = strconv.ParseUint(v, 10, 32)
 			}
@@ -383,7 +397,7 @@ func scanMappings(r io.Reader, proc bool, groups map[int]map[reply]*daemon, stat
 		}
 		m.busy[p] = true
 		if strings.Contains(line, " ESTABLISHED ") {
-			if d.probes[p] == 0 {
+			if d.probes[p] == 0 && !health {
 				m.active++
 				if len(m.connections) < 512 {
 					m.connections = append(m.connections, liveConnection{Source: origin + ":" + sport, Port: p, id: uint32(id)})

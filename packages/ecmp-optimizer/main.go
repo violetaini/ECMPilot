@@ -176,7 +176,7 @@ func (d *daemon) status(now int64) map[string]any {
 		"contiguous": d.contiguous(), "recovered": d.last.recovered(),
 		"busy": len(d.busy), "established": d.established, "new_60s": minute, "conflicts": d.conflicts,
 		"fallback_empty": d.last.Empty, "fallback_inactive": d.last.Inactive, "non_initial": d.last.NonInitial,
-		"ordinary": d.last.Inactive + d.last.Empty, "probe_nat": d.last.Probe, "issued": d.last.Attempt - d.last.Empty,
+		"ordinary": d.last.Inactive + d.last.Empty, "probe_nat": d.last.Probe, "health_bypass": d.last.Health, "issued": d.last.Attempt - d.last.Empty,
 		"cursor": d.last.Cursor, "map_size": len(d.slots) - countVacant(d.slots), "batch": d.batch, "pending": len(d.queue) + d.inflight, "last_round": d.previous,
 		"probe_rx_bytes": d.probeRX, "probe_tx_bytes": d.probeTX, "probes_accounted": d.accounted,
 		"initial": d.initial, "boundary_ms": round(d.cut), "measured": d.publishedAt, "verified_at": d.evidenceAt,
@@ -200,7 +200,7 @@ func (d *daemon) status(now int64) map[string]any {
 
 func (d *daemon) update(now int64, m mapping, count counters, guard string) (string, error) {
 	if count.Empty < d.last.Empty || count.Inactive < d.last.Inactive || count.Attempt < d.last.Attempt ||
-		count.Retry < d.last.Retry || count.Probe < d.last.Probe || count.NonInitial < d.last.NonInitial {
+		count.Retry < d.last.Retry || count.Probe < d.last.Probe || count.NonInitial < d.last.NonInitial || count.Health < d.last.Health {
 		return "", fmt.Errorf("counters reset")
 	}
 	if err := d.reconcile(now, m.busy, count.Cursor); err != nil {

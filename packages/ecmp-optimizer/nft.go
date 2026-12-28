@@ -66,9 +66,11 @@ add rule %[1]s try_%[2]s counter jump issue_%[2]s comment "%[2]s:retry"%[7]s
 add rule %[1]s try_%[2]s meta l4proto tcp counter %[6]s comment "%[2]s:empty"
 add rule %[1]s t_%[2]s tcp flags & (syn | ack | rst | fin) != syn counter %[6]s comment "%[2]s:non_initial"
 add rule %[1]s t_%[2]s meta iif 0 meta mark %[3]d ip saddr %[4]s meta l4proto tcp counter snat to %[4]s : tcp sport comment "%[2]s:probe"
+add rule %[1]s t_%[2]s meta iif 0 meta mark %[8]d ct mark 0 ct mark set %[8]d
+add rule %[1]s t_%[2]s meta iif 0 meta mark %[8]d meta l4proto tcp counter %[6]s comment "%[2]s:health"
 add rule %[1]s t_%[2]s meta oif %[5]d ip daddr @live_%[2]s jump select_%[2]s
 add rule %[1]s t_%[2]s meta l4proto tcp counter %[6]s comment "%[2]s:inactive"
-`, table, c.name, probeMark, w.ip, w.index, action, retries) + issueRule(c.name) + d.dispatch()
+`, table, c.name, probeMark, w.ip, w.index, action, retries, healthMark) + issueRule(c.name) + d.dispatch()
 }
 
 func (d *daemon) uninstall() string {
@@ -107,7 +109,7 @@ func issueRule(name string) string {
 }
 
 type counters struct {
-	Cursor, Attempt, Retry, Empty, Inactive, Probe, NonInitial int
+	Cursor, Attempt, Retry, Empty, Inactive, Probe, NonInitial, Health int
 }
 
 func (c counters) recovered() int { return max(0, c.Retry-c.Empty) }
@@ -172,6 +174,9 @@ func parseCounters(text string) (map[string]counters, error) {
 		case "probe":
 			field = 16
 			v.Probe = n
+		case "health":
+			field = 128
+			v.Health = n
 		case "non_initial":
 			field = 32
 			v.NonInitial = n
@@ -185,7 +190,8 @@ func parseCounters(text string) (map[string]counters, error) {
 		out[name] = v
 	}
 	for name, mask := range seen {
-		if mask != 127 {
+		// Accept a frozen snapshot from a pre-health core on handoff.
+		if mask != 127 && mask != 255 {
 			return nil, fmt.Errorf("incomplete nft counters for %s", name)
 		}
 	}
